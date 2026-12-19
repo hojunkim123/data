@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>웹 데이터 로거</title>
+<style>
+  body{font-family:'Malgun Gothic',sans-serif;margin:16px;color:#222}
+  h1{font-size:20px;margin:0 0 10px}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+  button,select{font-size:15px;padding:6px 12px}
+  #btnConnect.on{background:#fdd}
+  #status{font-weight:bold}
+  #warn{background:#fff3cd;border:1px solid #e0c36a;padding:8px 12px;margin-bottom:8px}
+  #last{color:#666;font-size:13px;margin-bottom:8px;font-family:Consolas,monospace}
+  canvas{width:100%;max-width:960px;border:1px solid #9ab;background:#fff}
+  #legend span{margin-right:14px;font-size:14px}
+  .tablewrap{max-height:280px;overflow:auto;border:1px solid #ccc;max-width:960px;margin-top:8px}
+  table{border-collapse:collapse;width:100%}
+  th,td{border:1px solid #ddd;padding:3px 10px;text-align:center;font-size:14px}
+  th{position:sticky;top:0;background:#eef}
+</style>
+</head>
+<body>
+<h1>웹 데이터 로거 (아두이노 시리얼 → 표·그래프·CSV)</h1>
+<div id="warn" hidden></div>
+<div class="bar">
+  <button id="btnConnect">연결</button>
+  <label>Baud <select id="baud">
+    <option>9600</option><option>19200</option><option>38400</option>
+    <option>57600</option><option>115200</option></select></label>
+  <button id="btnClear">Clear Columns</button>
+  <button id="btnCsv">CSV 저장</button>
+  <span id="status">연결 안 됨</span>
+</div>
+<div id="last">받은 데이터: -</div>
+<canvas id="chart" width="960" height="320"></canvas>
+<div id="legend"></div>
+<div class="tablewrap"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const MAXPTS = 200, MAXROWS = 300;
+const COLORS = ['#e6194b','#3cb44b','#4363d8','#f58231','#911eb4','#008b8b','#8a6d00'];
+let headers = ['Time','sensor1','sensor2','sensor3'];
+let rows = [], port = null, reader = null, keep = false, t0 = Date.now(), pending = false;
+
+const pad = n => String(n).padStart(2,'0');
+const nowTime = () => { const d=new Date(); return pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds()); };
+const nowDate = () => { const d=new Date(); return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate()); };
+const isNum = v => v !== undefined && v !== '' && !isNaN(Number(v));
+
+function renderHead(){
+  $('head').innerHTML = headers.map(h => '<th>'+String(h).replace(/</g,'&lt;')+'</th>').join('');
+}
+
+// 한 줄 해석: PLX-DAQ 형식(DATA/LABEL/CLEARDATA...)과 "12,34,56" 같은 숫자 줄을 모두 지원
+function handleLine(line){
+  line = line.trim();
+  if(!line) return;
+  $('last').textContent = '받은 데이터: ' + line;
+  const p = line.split(',').map(s => s.trim());
+  const cmd = p[0].toUpperCase();
+  if(cmd==='CLEARDATA' || cmd==='CLEARSHEET'){ clearAll(); return; }
+  if(cmd==='LABEL'){ headers = p.slice(1); renderHead(); return; }
+  if(cmd==='RESETTIMER'){ t0 = Date.now(); return; }
+  if(['MSG','CELL','ROW','SAVEWORKBOOK','SAVEWORKBOOKAS','FORCEEXCELQUIT','PAUSELOGGING','RESUMELOGGING'].includes(cmd)) return;
+  let vals;
+  if(cmd==='DATA'){
+    vals = p.slice(1).map(v => {
+      const u = v.toUpperCase();
+      if(u==='TIME') return nowTime();
+      if(u==='DATE') return nowDate();
+      if(u==='TIMER') return ((Date.now()-t0)/1000).toFixed(2);
+      return v;
+    });
+  } else {
+    const nums = line.split(/[,\s]+/);
+    if(!nums.every(isNum)) return;          // 숫자가 아닌 줄은 무시
+    vals = [nowTime(), ...nums];
+  }
+  addRow(vals);
+}
+
+function addRow(vals){
+  while(headers.length < vals.length) headers.push('sensor'+(headers.length));
+  if(!$('head').children.length || $('head').children.length !== headers.length) renderHead();
+  rows.push(vals);
+  const tr = document.createElement('tr');
+  tr.innerHTML = vals.map(v => '<td>'+String(v).replace(/</g,'&lt;')+'</td>').join('');
+  const body = $('body');
+  body.appendChild(tr);
+  while(body.children.length > MAXROWS) body.removeChild(body.firstChild);
+  body.parentElement.parentElement.scrollTop = 1e9;
+  if(!pending){ pending = true; requestAnimationFrame(() => { pending = false; drawChart(); }); }
+}
+
+function clearAll(){
+  rows = []; $('body').innerHTML = ''; t0 = Date.now(); drawChart();
+}
+
+function drawChart(){
+  const c = $('chart'), g = c.getContext('2d'), W = c.width, H = c.height;
+  g.clearRect(0,0,W,H);
+  const L=56, R=12, T=12, B=26, data = rows.slice(-MAXPTS);
+  const cols = [];
+  for(let j=1;j<headers.length;j++) if(data.some(r => isNum(r[j]))) cols.push(j);
+  $('legend').innerHTML = cols.map((j,k) =>
+    '<span style="color:'+COLORS[k%COLORS.length]+'">■ '+String(headers[j]).replace(/</g,'&lt;')+'</span>').join('');
+  let min = Infinity, max = -Infinity;
+  cols.forEach(j => data.forEach(r => { if(isNum(r[j])){ const v=Number(r[j]); if(v<min)min=v; if(v>max)max=v; } }));
+  if(!cols.length){ min=0; max=1; }
+  if(min===max){ min-=1; max+=1; }
+  const pad_ = (max-min)*0.05; min-=pad_; max+=pad_;
+  g.font = '12px sans-serif'; g.fillStyle = '#555'; g.strokeStyle = '#e3e3e3'; g.lineWidth = 1;
+  for(let i=0;i<=5;i++){
+    const y = T + (H-T-B)*i/5, v = max - (max-min)*i/5;
+    g.beginPath(); g.moveTo(L,y); g.lineTo(W-R,y); g.stroke();
+    g.textAlign = 'right'; g.fillText(v.toFixed(Math.abs(max-min)<10?2:0), L-6, y+4);
+  }
+  const n = data.length, xs = i => L + (W-L-R) * (n<=1 ? 0 : i/(n-1));
+  cols.forEach((j,k) => {
+    g.strokeStyle = COLORS[k%COLORS.length]; g.lineWidth = 2; g.beginPath();
+    let started = false;
+    data.forEach((r,i) => {
+      if(!isNum(r[j])) return;
+      const x = xs(i), y = T + (H-T-B) * (1 - (Number(r[j])-min)/(max-min));
+      if(started) g.lineTo(x,y); else { g.moveTo(x,y); started = true; }
+    });
+    g.stroke();
+  });
+  g.fillStyle = '#555'; g.textAlign = 'left';
+  if(n) g.fillText(String(data[0][0]), L, H-8);
+  g.textAlign = 'right';
+  if(n>1) g.fillText(String(data[n-1][0]), W-R, H-8);
+}
+
+function setStatus(t){ $('status').textContent = t; }
+function setUI(on){
+  $('btnConnect').textContent = on ? '연결 끊기' : '연결';
+  $('btnConnect').classList.toggle('on', on);
+  $('baud').disabled = on;
+  setStatus(on ? '연결됨 (수신 중)' : '연결 안 됨');
+}
+
+async function connect(){
+  try{
+    port = await navigator.serial.requestPort();
+    await port.open({baudRate: Number($('baud').value)});
+  }catch(e){
+    port = null;
+    setStatus(e.name==='NotFoundError' ? '포트를 선택하지 않았습니다' : '연결 실패: '+e.message);
+    return;
+  }
+  keep = true; setUI(true); readLoop();
+}
+
+async function readLoop(){
+  const dec = new TextDecoder(); let buf = '';
+  while(port && port.readable && keep){
+    reader = port.readable.getReader();
+    try{
+      while(true){
+        const {value, done} = await reader.read();
+        if(done) break;
+        buf += dec.decode(value, {stream:true});
+        const parts = buf.split('\n'); buf = parts.pop();
+        parts.forEach(handleLine);
+        if(buf.length > 5000) buf = '';
+      }
+    }catch(e){
+      setStatus('읽기 중단: '+e.message);
+    }finally{
+      reader.releaseLock(); reader = null;
+    }
+  }
+  try{ await port.close(); }catch(e){}
+  port = null; keep = false; setUI(false);
+}
+
+async function disconnect(){
+  keep = false;
+  if(reader){ try{ await reader.cancel(); }catch(e){} }
+}
+
+function csvCell(v){
+  v = String(v===undefined||v===null ? '' : v);
+  return /[",\r\n]/.test(v) ? '"'+v.replace(/"/g,'""')+'"' : v;
+}
+function saveCsv(){
+  if(!rows.length){ setStatus('저장할 데이터가 없습니다'); return; }
+  const lines = [headers, ...rows].map(r => headers.map((_,j) => csvCell(r[j])).join(','));
+  const blob = new Blob(['\ufeff'+lines.join('\r\n')], {type:'text/csv;charset=utf-8'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'data_'+nowDate()+'_'+nowTime().replace(/:/g,'')+'.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$('btnConnect').onclick = () => port ? disconnect() : connect();
+$('btnClear').onclick = clearAll;
+$('btnCsv').onclick = saveCsv;
+
+renderHead(); drawChart();
+if(!('serial' in navigator)){
+  $('warn').hidden = false;
+  $('warn').textContent = '이 브라우저는 시리얼 연결을 지원하지 않습니다. PC/노트북/크롬북의 Chrome 또는 Edge로 열어 주세요. (주소가 https:// 이거나 파일을 직접 연 경우에만 동작)';
+  $('btnConnect').disabled = true;
+}else{
+  navigator.serial.addEventListener('disconnect', () => { keep = false; });
+}
+</script>
+</body>
+</html>
